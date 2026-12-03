@@ -122,14 +122,17 @@ begin
   g_hwndParent := hwndParent;
   g_stacktop   := stacktop;
   g_variables  := variables;
-  g_hwndList   := FindWindowEx(FindWindowEx(g_hwndParent, 0, '#32770', nil), 0,'SysListView32', nil);
+  if g_hwndParent <> 0 then
+    g_hwndList := FindWindowEx(FindWindowEx(g_hwndParent, 0, '#32770', nil), 0,'SysListView32', nil)
+  else
+    g_hwndList := 0;
   g_extraparameters := extraparameters;
 end;
 
 
 function Call(NSIS_func : String) : Integer;
 var
-  codeoffset: Integer; //The ID of nsis function
+  codeoffset: Integer; //The ID of the NSIS function
 begin
   Result := 0;
   codeoffset := StrToIntDef(NSIS_func, 0);
@@ -145,14 +148,14 @@ var
   ItemCount : Integer;
   item: TLVItem;
 begin
-  Result := FAlse;
+  Result := False;
   if g_hwndList = 0 then exit;
   FillChar( item, sizeof(item), 0 );
   ItemCount := SendMessage(g_hwndList, LVM_GETITEMCOUNT, 0, 0);
   item.iItem := ItemCount;
   item.mask := LVIF_TEXT;
   item.pszText := PChar(Msg);
-  ListView_InsertItem(g_hwndList, item);
+  Result := ListView_InsertItem(g_hwndList, item) <> -1;
   ListView_EnsureVisible(g_hwndList, ItemCount, TRUE);
 end;
 
@@ -160,7 +163,8 @@ function PopString(): string;
 var
   th: pstack_t;
 begin
-  if integer(g_stacktop^) <> 0 then begin
+  Result := '';
+  if (integer(g_stacktop) <> 0) and (integer(g_stacktop^) <> 0) then begin
     th := g_stacktop^;
     Result := PChar(@th.text);
     g_stacktop^ := th.next;
@@ -173,10 +177,12 @@ var
   th: pstack_t;
 begin
   if integer(g_stacktop) <> 0 then begin
-    th := pstack_t(GlobalAlloc(GPTR, SizeOf(stack_t) + g_stringsize));
-    lstrcpyn(@th.text, PChar(str), g_stringsize);
-    th.next := g_stacktop^;
-    g_stacktop^ := th;
+    th := pstack_t(GlobalAlloc(GPTR, SizeOf(stack_t) + g_stringsize * SizeOf(Char)));
+    if th <> nil then begin
+      lstrcpyn(@th.text, PChar(str), g_stringsize);
+      th.next := g_stacktop^;
+      g_stacktop^ := th;
+    end;
   end;
 end;
 
@@ -190,8 +196,8 @@ end;
 
 procedure SetUserVariable(const varnum: TVariableList; const value: string);
 begin
-  if (value <> '') and (integer(varnum) >= 0) and (integer(varnum) < integer(__INST_LAST)) then
-    lstrcpy(g_variables + integer(varnum) * g_stringsize, PChar(value))
+  if (integer(varnum) >= 0) and (integer(varnum) < integer(__INST_LAST)) then
+    lstrcpyn(g_variables + integer(varnum) * g_stringsize, PChar(value), g_stringsize)
 end;
 
 procedure NSISDialog(const text, caption: string; const buttons: integer);

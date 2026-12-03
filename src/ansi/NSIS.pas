@@ -2,7 +2,7 @@
     Original Code from
     (C) 2001 - Peter Windridge
 
-    Code in seperate unit and some changes
+    Code in separate unit and some changes
     2003 by Bernhard Mayer
 
     Fixed and formatted by Brett Dever
@@ -83,7 +83,8 @@ function PopString(): string;
 var
   th: pstack_t;
 begin
-  if integer(g_stacktop^) <> 0 then begin
+  Result := '';
+  if (integer(g_stacktop) <> 0) and (integer(g_stacktop^) <> 0) then begin
     th := g_stacktop^;
     Result := PChar(@th.text);
     g_stacktop^ := th.next;
@@ -96,10 +97,12 @@ var
   th: pstack_t;
 begin
   if integer(g_stacktop) <> 0 then begin
-    th := pstack_t(GlobalAlloc(GPTR, SizeOf(stack_t) + g_stringsize));
-    lstrcpyn(@th.text, PChar(str), g_stringsize);
-    th.next := g_stacktop^;
-    g_stacktop^ := th;
+    th := pstack_t(GlobalAlloc(GPTR, SizeOf(stack_t) + g_stringsize * SizeOf(Char)));
+    if th <> nil then begin
+      lstrcpyn(@th.text, PChar(str), g_stringsize);
+      th.next := g_stacktop^;
+      g_stacktop^ := th;
+    end;
   end;
 end;
 
@@ -113,8 +116,8 @@ end;
 
 procedure SetUserVariable(const varnum: TVariableList; const value: string);
 begin
-  if (value <> '') and (integer(varnum) >= 0) and (integer(varnum) < integer(__INST_LAST)) then
-    lstrcpy(g_variables + integer(varnum) * g_stringsize, PChar(value))
+  if (integer(varnum) >= 0) and (integer(varnum) < integer(__INST_LAST)) then
+    lstrcpyn(g_variables + integer(varnum) * g_stringsize, PChar(value), g_stringsize)
 end;
 
 procedure NSISDialog(const text, caption: string; const buttons: integer);

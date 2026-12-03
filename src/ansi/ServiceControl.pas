@@ -2,7 +2,7 @@
 License Agreement
 
 This content is subject to the Mozilla Public License Version 1.1 (the "License");
-You may not use this plugin except in compliance with the License. You may
+you may not use this plugin except in compliance with the License. You may
 obtain a copy of the License at http://www.mozilla.org/MPL.
 
 Alternatively, you may redistribute this library, use and/or modify it
@@ -26,7 +26,7 @@ unit ServiceControl;
 interface
 
 uses
-  Windows, SysUtils, WinSvc, DateUtils;
+  Windows, SysUtils, WinSvc;
 
   function InstallService(ServiceName, DisplayName: String; ServiceType: DWORD; StartType: DWORD; BinaryPathName: String; Dependencies: String; Username: String; Password: String): Integer;
   function RemoveService(ServiceName: String): Integer;
@@ -62,53 +62,515 @@ uses
 
 implementation
 
-function WaitForFileRelease(ServiceName: String; Timeout: Integer): Integer;
+const
+  ADVAPI32_DLL = 'advapi32.dll';
 
-  function GetFilename(ServiceFileName: String): String;
-  var
-    FilePath: String;
-    FileName: String;
-  const
-    ParameterDelimiter = ' ';
-  begin
-    FilePath := ExtractFilePath(ServiceFileName);
+  SERVICE_CONFIG_DESCRIPTION = 1;
+  SERVICE_CONFIG_FAILURE_ACTIONS = 2;
+  SERVICE_CONFIG_DELAYED_AUTO_START_INFO = 3;
+  SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = 4;
 
-    FileName := Copy(ServiceFileName, Length(FilePath) + 1, Length(ServiceFileName) - Length(FilePath));
+  SC_ACTION_RESTART = 1;
+  FAILURE_ACTION_COUNT = 3;
 
-    if Pos(ParameterDelimiter, Filename) <> 0 then
-      FileName := Copy(FileName, 0, Pos(ParameterDelimiter, Filename) - Length(ParameterDelimiter));
+  STATUS_POLL_INTERVAL = 250;
+  FILE_RELEASE_POLL_INTERVAL = 250;
+  MILLISECONDS_PER_SECOND = 1000;
 
-    Result := FilePath + FileName;
+  SERVICE_NAME_BUFFER_LENGTH = 256;
+  SERVICE_NAME_BUFFER_ATTEMPTS = 4;
+
+  LOCAL_ACCOUNT_PREFIX = '.\';
+  LOCAL_SYSTEM_ACCOUNT = 'LocalSystem';
+  NT_PATH_PREFIX = '\??\';
+  EXECUTABLE_EXTENSION = '.exe';
+
+  EmptyWideText: WideChar = #0;
+
+type
+  TServiceDescriptionW = record
+    lpDescription: PWideChar;
+  end;
+  PServiceDescriptionW = ^TServiceDescriptionW;
+
+  TServiceAction = record
+    aType: DWORD;
+    Delay: DWORD;
+  end;
+  TServiceActions = array[0..FAILURE_ACTION_COUNT - 1] of TServiceAction;
+  PServiceActions = ^TServiceActions;
+
+  TServiceFailureActionsW = record
+    dwResetPeriod: DWORD;
+    lpRebootMsg: PWideChar;
+    lpCommand: PWideChar;
+    cActions: DWORD;
+    lpsaActions: PServiceActions;
+  end;
+  PServiceFailureActionsW = ^TServiceFailureActionsW;
+
+  TServiceConfigFlag = record
+    Enabled: DWORD;
+  end;
+  PServiceConfigFlag = ^TServiceConfigFlag;
+
+  TServiceNames = array of String;
+
+  TServiceConfigInfo = record
+    BinaryPath: String;
+    StartType: DWORD;
+    ServiceStartName: String;
   end;
 
+  TQueryServiceConfig2W = function(hService: SC_HANDLE; dwInfoLevel: DWORD; lpBuffer: Pointer; cbBufSize: DWORD; var pcbBytesNeeded: DWORD): BOOL; stdcall;
+  TChangeServiceConfig2W = function(hService: SC_HANDLE; dwInfoLevel: DWORD; lpInfo: Pointer): BOOL; stdcall;
+
+function SvcStartService(hService: SC_HANDLE; dwNumServiceArgs: DWORD; lpServiceArgVectors: Pointer): BOOL; stdcall; external ADVAPI32_DLL name 'StartServiceA';
+function SvcEnumDependentServices(hService: SC_HANDLE; dwServiceState: DWORD; lpServices: Pointer; cbBufSize: DWORD; var pcbBytesNeeded: DWORD; var lpServicesReturned: DWORD): BOOL; stdcall; external ADVAPI32_DLL name 'EnumDependentServicesA';
+
+function SvcQueryConfig2W(hService: SC_HANDLE; dwInfoLevel: DWORD; lpBuffer: Pointer; cbBufSize: DWORD; var pcbBytesNeeded: DWORD): BOOL;
 var
-  StatusReached: Boolean;
-  TimeOutReached: Boolean;
-  TimeoutDate: TDateTime;
-  ServiceResult: Integer;
-  ServiceFileName: String;
-  FileName: String;
-  FileHandle: Cardinal;
-const
-  WAIT_TIMEOUT = 250;
+  QueryConfig2: TQueryServiceConfig2W;
+begin
+  @QueryConfig2 := GetProcAddress(GetModuleHandle(ADVAPI32_DLL), 'QueryServiceConfig2W');
+
+  if Assigned(QueryConfig2) then
+    Result := QueryConfig2(hService, dwInfoLevel, lpBuffer, cbBufSize, pcbBytesNeeded)
+  else
+  begin
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    Result := False;
+  end;
+end;
+
+function SvcChangeConfig2W(hService: SC_HANDLE; dwInfoLevel: DWORD; lpInfo: Pointer): BOOL;
+var
+  ChangeConfig2: TChangeServiceConfig2W;
+begin
+  @ChangeConfig2 := GetProcAddress(GetModuleHandle(ADVAPI32_DLL), 'ChangeServiceConfig2W');
+
+  if Assigned(ChangeConfig2) then
+    Result := ChangeConfig2(hService, dwInfoLevel, lpInfo)
+  else
+  begin
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    Result := False;
+  end;
+end;
+
+function WideTextPointer(const Value: WideString): PWideChar;
+begin
+  if Value = '' then
+    Result := @EmptyWideText
+  else
+    Result := PWideChar(Value);
+end;
+
+function TickDifference(StartTick: DWORD): DWORD;
+var
+  CurrentTick: DWORD;
+begin
+  CurrentTick := GetTickCount;
+
+  if CurrentTick >= StartTick then
+    Result := CurrentTick - StartTick
+  else
+    Result := High(DWORD) - StartTick + CurrentTick + 1;
+end;
+
+function TimeoutReached(StartTick: DWORD; Timeout: Integer): Boolean;
+begin
+  Result := Int64(TickDifference(StartTick)) >= Int64(Timeout) * MILLISECONDS_PER_SECOND;
+end;
+
+function NormalizeAccountName(const Username: String): String;
+begin
+  if (Username = '') or (Pos('\', Username) <> 0) or (Pos('@', Username) <> 0) or SameText(Username, LOCAL_SYSTEM_ACCOUNT) then
+    Result := Username
+  else
+    Result := LOCAL_ACCOUNT_PREFIX + Username;
+end;
+
+function ExpandEnvironment(const Value: String): String;
+var
+  Size: DWORD;
+  Expanded: String;
+begin
+  Result := Value;
+  Size := ExpandEnvironmentStrings(PChar(Value), nil, 0);
+
+  if Size > 0 then
+  begin
+    SetLength(Expanded, Size + 1);
+
+    if ExpandEnvironmentStrings(PChar(Value), PChar(Expanded), Size + 1) > 0 then
+      Result := PChar(Expanded);
+  end;
+end;
+
+function ExtractExecutablePath(const BinaryPath: String): String;
+var
+  CommandLine: String;
+  ClosingQuote: Integer;
+  Position: Integer;
+  Candidate: String;
+begin
+  Result := '';
+  CommandLine := Trim(ExpandEnvironment(BinaryPath));
+
+  if Copy(CommandLine, 1, Length(NT_PATH_PREFIX)) = NT_PATH_PREFIX then
+    Delete(CommandLine, 1, Length(NT_PATH_PREFIX));
+
+  if CommandLine = '' then
+    Exit;
+
+  if CommandLine[1] = '"' then
+  begin
+    Delete(CommandLine, 1, 1);
+    ClosingQuote := Pos('"', CommandLine);
+
+    if ClosingQuote > 0 then
+      Result := Copy(CommandLine, 1, ClosingQuote - 1)
+    else
+      Result := CommandLine;
+  end
+  else
+  begin
+    Position := 1;
+
+    while (Result = '') and (Position <= Length(CommandLine) + 1) do
+    begin
+      if (Position > Length(CommandLine)) or (CommandLine[Position] = ' ') then
+      begin
+        Candidate := Copy(CommandLine, 1, Position - 1);
+
+        if FileExists(Candidate) then
+          Result := Candidate
+        else if FileExists(Candidate + EXECUTABLE_EXTENSION) then
+          Result := Candidate + EXECUTABLE_EXTENSION;
+      end;
+
+      Inc(Position);
+    end;
+  end;
+end;
+
+function QueryStatus(ServiceName: String; var ServiceStatus: TServiceStatus): Integer;
+var
+  ManagerHandle: SC_HANDLE;
+  ServiceHandle: SC_HANDLE;
+begin
+  Result := 0;
+  FillChar(ServiceStatus, SizeOf(ServiceStatus), 0);
+
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
+
+  if ManagerHandle <> 0 then
+  begin
+    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_STATUS);
+
+    if ServiceHandle <> 0 then
+    begin
+      if not QueryServiceStatus(ServiceHandle, ServiceStatus) then
+        Result := GetLastError;
+
+      CloseServiceHandle(ServiceHandle);
+    end
+    else
+      Result := GetLastError;
+
+    CloseServiceHandle(ManagerHandle);
+  end
+  else
+    Result := GetLastError;
+end;
+
+function StoppedServiceErrorCode(const ServiceStatus: TServiceStatus): Integer;
+begin
+  if ServiceStatus.dwWin32ExitCode <> NO_ERROR then
+    Result := ServiceStatus.dwWin32ExitCode
+  else
+    Result := ERROR_SERVICE_NOT_ACTIVE;
+end;
+
+function QueryConfigInfo(ServiceName: String; var ConfigInfo: TServiceConfigInfo): Integer;
+var
+  ManagerHandle: SC_HANDLE;
+  ServiceHandle: SC_HANDLE;
+  BytesNeeded: DWORD;
+  ServiceConfig: PQueryServiceConfig;
+begin
+  ConfigInfo.BinaryPath := '';
+  ConfigInfo.StartType := 0;
+  ConfigInfo.ServiceStartName := '';
+
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
+
+  if ManagerHandle <> 0 then
+  begin
+    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
+
+    if ServiceHandle <> 0 then
+    begin
+      ServiceConfig := nil;
+      BytesNeeded := 0;
+
+      if QueryServiceConfig(ServiceHandle, ServiceConfig, 0, BytesNeeded) then
+        Result := ERROR_INVALID_DATA
+      else
+      begin
+        Result := GetLastError;
+
+        if Result = ERROR_INSUFFICIENT_BUFFER then
+        begin
+          GetMem(ServiceConfig, BytesNeeded);
+          try
+            if QueryServiceConfig(ServiceHandle, ServiceConfig, BytesNeeded, BytesNeeded) then
+            begin
+              ConfigInfo.BinaryPath := ServiceConfig^.lpBinaryPathName;
+              ConfigInfo.StartType := ServiceConfig^.dwStartType;
+              ConfigInfo.ServiceStartName := ServiceConfig^.lpServiceStartName;
+              Result := 0;
+            end
+            else
+              Result := GetLastError;
+          finally
+            FreeMem(ServiceConfig);
+          end;
+        end;
+      end;
+
+      CloseServiceHandle(ServiceHandle);
+    end
+    else
+      Result := GetLastError;
+
+    CloseServiceHandle(ManagerHandle);
+  end
+  else
+    Result := GetLastError;
+end;
+
+function QueryConfig2(ServiceName: String; InfoLevel: DWORD; var Buffer: Pointer): Integer;
+var
+  ManagerHandle: SC_HANDLE;
+  ServiceHandle: SC_HANDLE;
+  BytesNeeded: DWORD;
+begin
+  Buffer := nil;
+
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
+
+  if ManagerHandle <> 0 then
+  begin
+    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
+
+    if ServiceHandle <> 0 then
+    begin
+      BytesNeeded := 0;
+
+      if SvcQueryConfig2W(ServiceHandle, InfoLevel, nil, 0, BytesNeeded) then
+        Result := ERROR_INVALID_DATA
+      else
+      begin
+        Result := GetLastError;
+
+        if Result = ERROR_INSUFFICIENT_BUFFER then
+        begin
+          GetMem(Buffer, BytesNeeded);
+
+          if SvcQueryConfig2W(ServiceHandle, InfoLevel, Buffer, BytesNeeded, BytesNeeded) then
+            Result := 0
+          else
+          begin
+            Result := GetLastError;
+            FreeMem(Buffer);
+            Buffer := nil;
+          end;
+        end;
+      end;
+
+      CloseServiceHandle(ServiceHandle);
+    end
+    else
+      Result := GetLastError;
+
+    CloseServiceHandle(ManagerHandle);
+  end
+  else
+    Result := GetLastError;
+end;
+
+function ChangeConfig(ServiceName: String; StartType: DWORD; BinaryPath: PChar; Username: PChar; Password: PChar): Integer;
+var
+  ManagerHandle: SC_HANDLE;
+  ServiceHandle: SC_HANDLE;
+  LockHandle: SC_LOCK;
 begin
   Result := 0;
 
-  StatusReached := False;
-  TimeOutReached := False;
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT or SC_MANAGER_LOCK);
 
-  ServiceResult := GetServiceBinaryPath(ServiceName, ServiceFileName);
-
-  if ServiceResult = 0 then
+  if ManagerHandle <> 0 then
   begin
+    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_CHANGE_CONFIG);
 
-    Filename := GetFilename(ServiceFileName);
-
-    if FileExists(FileName) then
+    if ServiceHandle <> 0 then
     begin
-      TimeoutDate := IncSecond(Now, Timeout);
+      LockHandle := LockServiceDatabase(ManagerHandle);
 
-      while not StatusReached and not TimeOutReached do
+      if LockHandle <> nil then
+      begin
+        if not ChangeServiceConfig(ServiceHandle, SERVICE_NO_CHANGE, StartType, SERVICE_NO_CHANGE, BinaryPath, nil, nil, nil, Username, Password, nil) then
+          Result := GetLastError;
+
+        UnlockServiceDatabase(LockHandle);
+      end
+      else
+        Result := GetLastError;
+
+      CloseServiceHandle(ServiceHandle);
+    end
+    else
+      Result := GetLastError;
+
+    CloseServiceHandle(ManagerHandle);
+  end
+  else
+    Result := GetLastError;
+end;
+
+function ChangeConfig2(ServiceName: String; InfoLevel: DWORD; Info: Pointer; DesiredAccess: DWORD): Integer;
+var
+  ManagerHandle: SC_HANDLE;
+  ServiceHandle: SC_HANDLE;
+  LockHandle: SC_LOCK;
+begin
+  Result := 0;
+
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT or SC_MANAGER_LOCK);
+
+  if ManagerHandle <> 0 then
+  begin
+    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), DesiredAccess);
+
+    if ServiceHandle <> 0 then
+    begin
+      LockHandle := LockServiceDatabase(ManagerHandle);
+
+      if LockHandle <> nil then
+      begin
+        if not SvcChangeConfig2W(ServiceHandle, InfoLevel, Info) then
+          Result := GetLastError;
+
+        UnlockServiceDatabase(LockHandle);
+      end
+      else
+        Result := GetLastError;
+
+      CloseServiceHandle(ServiceHandle);
+    end
+    else
+      Result := GetLastError;
+
+    CloseServiceHandle(ManagerHandle);
+  end
+  else
+    Result := GetLastError;
+end;
+
+function EnumerateActiveDependents(ServiceHandle: SC_HANDLE; var ServiceNames: TServiceNames): Integer;
+var
+  Dependencies: PEnumServiceStatus;
+  CurrentDependency: PEnumServiceStatus;
+  BytesNeeded: DWORD;
+  ServicesReturned: DWORD;
+  i: Integer;
+begin
+  Result := 0;
+  ServiceNames := nil;
+
+  Dependencies := nil;
+  BytesNeeded := 0;
+  ServicesReturned := 0;
+
+  if not SvcEnumDependentServices(ServiceHandle, SERVICE_ACTIVE, Dependencies, 0, BytesNeeded, ServicesReturned) then
+  begin
+    Result := GetLastError;
+
+    if Result = ERROR_MORE_DATA then
+    begin
+      Result := 0;
+      GetMem(Dependencies, BytesNeeded);
+      try
+        if SvcEnumDependentServices(ServiceHandle, SERVICE_ACTIVE, Dependencies, BytesNeeded, BytesNeeded, ServicesReturned) then
+        begin
+          SetLength(ServiceNames, ServicesReturned);
+          CurrentDependency := Dependencies;
+
+          for i := 0 to Integer(ServicesReturned) - 1 do
+          begin
+            ServiceNames[i] := CurrentDependency^.lpServiceName;
+            Inc(CurrentDependency);
+          end;
+        end
+        else
+          Result := GetLastError;
+      finally
+        FreeMem(Dependencies);
+      end;
+    end;
+  end;
+end;
+
+function GetActiveDependents(ServiceName: String; var ServiceNames: TServiceNames): Integer;
+var
+  ManagerHandle: SC_HANDLE;
+  ServiceHandle: SC_HANDLE;
+begin
+  ServiceNames := nil;
+
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
+
+  if ManagerHandle <> 0 then
+  begin
+    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_ENUMERATE_DEPENDENTS);
+
+    if ServiceHandle <> 0 then
+    begin
+      Result := EnumerateActiveDependents(ServiceHandle, ServiceNames);
+      CloseServiceHandle(ServiceHandle);
+    end
+    else
+      Result := GetLastError;
+
+    CloseServiceHandle(ManagerHandle);
+  end
+  else
+    Result := GetLastError;
+end;
+
+function WaitForFileRelease(ServiceName: String; Timeout: Integer): Integer;
+var
+  BinaryPath: String;
+  FileName: String;
+  FileHandle: THandle;
+  LastError: DWORD;
+  StartTick: DWORD;
+  Finished: Boolean;
+begin
+  Result := GetServiceBinaryPath(ServiceName, BinaryPath);
+
+  if Result = 0 then
+  begin
+    FileName := ExtractExecutablePath(BinaryPath);
+
+    if (FileName <> '') and FileExists(FileName) then
+    begin
+      StartTick := GetTickCount;
+      Finished := False;
+
+      while not Finished do
       begin
         FileHandle := CreateFile(PChar(FileName), GENERIC_READ or GENERIC_WRITE, 0,
                                  nil, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
@@ -116,67 +578,63 @@ begin
         if FileHandle <> INVALID_HANDLE_VALUE then
         begin
           CloseHandle(FileHandle);
-          StatusReached := True;
-        end;
-
-        if not StatusReached and (TimeoutDate < Now) then
+          Finished := True;
+        end
+        else
         begin
-          TimeOutReached := True;
-          Result := Windows.WAIT_TIMEOUT;
+          LastError := GetLastError;
+
+          if (LastError = ERROR_FILE_NOT_FOUND) or (LastError = ERROR_PATH_NOT_FOUND) then
+            Finished := True
+          else if (LastError <> ERROR_SHARING_VIOLATION) and (LastError <> ERROR_LOCK_VIOLATION) then
+          begin
+            Result := LastError;
+            Finished := True;
+          end
+          else if TimeoutReached(StartTick, Timeout) then
+          begin
+            Result := WAIT_TIMEOUT;
+            Finished := True;
+          end
+          else
+            Sleep(FILE_RELEASE_POLL_INTERVAL);
         end;
       end;
-
     end;
-
-  end
-  else
-    Result := ServiceResult;
-
+  end;
 end;
 
 function WaitForStatus(ServiceName: String; Status: DWord; Timeout: Integer): Integer;
 var
-  CurrentStatus: DWord;
-  StatusResult: Integer;
-  StatusReached: Boolean;
-  TimeOutReached: Boolean;
-  ErrorOccured: Boolean;
-  TimeoutDate: TDateTime;
-const
-  WAIT_TIMEOUT = 250;
+  ServiceStatus: TServiceStatus;
+  StartTick: DWORD;
+  Finished: Boolean;
 begin
   Result := 0;
+  StartTick := GetTickCount;
+  Finished := False;
 
-  StatusReached := False;
-  TimeOutReached := False;
-  ErrorOccured := False;
-
-  TimeoutDate := IncSecond(Now, Timeout);
-
-  while not StatusReached and not ErrorOccured and not TimeOutReached do
+  while not Finished do
   begin
-    StatusResult := GetServiceStatus(ServiceName, CurrentStatus);
+    Result := QueryStatus(ServiceName, ServiceStatus);
 
-    if StatusResult = 0 then
+    if Result <> 0 then
+      Finished := True
+    else if ServiceStatus.dwCurrentState = Status then
+      Finished := True
+    else if (Status <> SERVICE_STOPPED) and (ServiceStatus.dwCurrentState = SERVICE_STOPPED) then
     begin
-      if Status = CurrentStatus then
-        StatusReached := True
-      else
-        Sleep(WAIT_TIMEOUT);
+      Result := StoppedServiceErrorCode(ServiceStatus);
+      Finished := True;
+    end
+    else if TimeoutReached(StartTick, Timeout) then
+    begin
+      Result := ERROR_SERVICE_REQUEST_TIMEOUT;
+      Finished := True;
     end
     else
-    begin
-      ErrorOccured := True;
-      Result := StatusResult;
-    end;
-
-    if not StatusReached and not ErrorOccured and (TimeoutDate < Now) then
-    begin
-      TimeOutReached := True;
-      Result := ERROR_SERVICE_REQUEST_TIMEOUT;
-    end;
+      Sleep(STATUS_POLL_INTERVAL);
   end;
-
 end;
 
 function ExistsService(ServiceName: String): Integer;
@@ -188,19 +646,19 @@ begin
 
   ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
 
-  if ManagerHandle > 0 then
+  if ManagerHandle <> 0 then
   begin
     ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
 
-    if ServiceHandle > 0 then
+    if ServiceHandle <> 0 then
       CloseServiceHandle(ServiceHandle)
     else
-      Result := System.GetLastError;
+      Result := GetLastError;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 end;
 
 function StartService(ServiceName: String; ServiceArguments: String; Timeout: Integer): Integer;
@@ -211,50 +669,49 @@ var
   ServiceHandle: SC_HANDLE;
   ServiceArgVectors: TArguments;
   NumServiceArgs: DWORD;
-const
-  ArgDelimitterQuote: String = '"';
-  ArgDelimitterWhiteSpace: String = ' ';
 
   procedure GetServiceArguments(ServiceArguments: String; var NumServiceArgs: DWORD; var ServiceArgVectors: TArguments);
   var
     Param: String;
     Split: Boolean;
     Quoted: Boolean;
-    CharIsDelimitter: Boolean;
+    CharIsDelimiter: Boolean;
   begin
     ServiceArgVectors := nil;
     NumServiceArgs := 0;
 
+    Param := '';
     Quoted := False;
+    ServiceArguments := Trim(ServiceArguments);
 
     while Length(ServiceArguments) > 0 do
     begin
       Split := False;
-      CharIsDelimitter := False;
+      CharIsDelimiter := False;
 
       if ServiceArguments[1] = ' ' then
         if not Quoted then
         begin
-          CharIsDelimitter := True;
+          CharIsDelimiter := True;
           Split := True;
         end;
 
       if ServiceArguments[1] = '"' then
       begin
         Quoted := not Quoted;
-        CharIsDelimitter := True;
+        CharIsDelimiter := True;
 
         if not Quoted then
           Split := True;
       end;
 
-      if not CharIsDelimitter then
+      if not CharIsDelimiter then
         Param := Param + ServiceArguments[1];
 
       if Split or (Length(ServiceArguments) = 1) then
       begin
         SetLength(ServiceArgVectors, Length(ServiceArgVectors) + 1);
-        GetMem(ServiceArgVectors[Length(ServiceArgVectors) -1], Length(Param) + 1);
+        GetMem(ServiceArgVectors[Length(ServiceArgVectors) -1], (Length(Param) + 1) * SizeOf(Char));
         StrPCopy(ServiceArgVectors[Length(ServiceArgVectors) -1], Param);
 
         Param := '';
@@ -267,47 +724,45 @@ const
 
     end;
 
-    if Length(ServiceArgVectors) > 0 then
-      NumServiceArgs := Length(ServiceArgVectors);
+    NumServiceArgs := Length(ServiceArgVectors);
   end;
 
   procedure FreeServiceArguments(ServiceArgVectors: TArguments);
   var
     i: Integer;
   begin
-    if Length(ServiceArgVectors) > 0 then
-      for i := 0 to Length(ServiceArgVectors) -1 do
-        FreeMem(ServiceArgVectors[i]);
+    for i := 0 to Length(ServiceArgVectors) -1 do
+      FreeMem(ServiceArgVectors[i]);
   end;
 
 begin
   ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
 
-  if ManagerHandle > 0 then
+  if ManagerHandle <> 0 then
   begin
     ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_START);
 
-    if ServiceHandle > 0 then
+    if ServiceHandle <> 0 then
     begin
       GetServiceArguments(ServiceArguments, NumServiceArgs, ServiceArgVectors);
-
-      if WinSvc.StartService(ServiceHandle, NumServiceArgs, ServiceArgVectors[0]) then
-        Result := WaitForStatus(ServiceName, SERVICE_RUNNING, Timeout)
-      else
-        Result := System.GetLastError;
-
-      FreeServiceArguments(ServiceArgVectors);
+      try
+        if SvcStartService(ServiceHandle, NumServiceArgs, Pointer(ServiceArgVectors)) then
+          Result := WaitForStatus(ServiceName, SERVICE_RUNNING, Timeout)
+        else
+          Result := GetLastError;
+      finally
+        FreeServiceArguments(ServiceArgVectors);
+      end;
 
       CloseServiceHandle(ServiceHandle);
     end
     else
-      Result := System.GetLastError;
-
+      Result := GetLastError;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 end;
 
 function StopService(ServiceName: String; WaitForFileRelease: Boolean; Timeout: Integer): Integer;
@@ -315,69 +770,48 @@ var
   ManagerHandle: SC_HANDLE;
   ServiceHandle: SC_HANDLE;
   ServiceStatus: TServiceStatus;
-  Dependencies: PEnumServiceStatus;
-  BytesNeeded: Cardinal;
-  ServicesReturned: Cardinal;
-  ServicesEnumerated: Boolean;
-  EnumerationSuccess: Boolean;
-  i: Cardinal;
+  DependentServices: TServiceNames;
+  i: Integer;
 begin
-  Result := 0;
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
 
-  BytesNeeded := 0;
-  ServicesReturned := 0;
-
-  Dependencies := nil;
-  ServicesEnumerated := False;
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT or SC_MANAGER_ENUMERATE_SERVICE);
-
-  if ManagerHandle > 0 then
+  if ManagerHandle <> 0 then
   begin
     ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_STOP or SERVICE_ENUMERATE_DEPENDENTS);
 
-    if ServiceHandle > 0 then
+    if ServiceHandle <> 0 then
     begin
-      if not EnumDependentServices(ServiceHandle, SERVICE_ACTIVE, Dependencies^, 0, BytesNeeded, ServicesReturned) then
+      Result := EnumerateActiveDependents(ServiceHandle, DependentServices);
+
+      i := 0;
+
+      while (Result = 0) and (i < Length(DependentServices)) do
       begin
-        ServicesEnumerated := True;
-        GetMem(Dependencies, BytesNeeded);
+        Result := StopService(DependentServices[i], False, Timeout);
 
-        EnumerationSuccess := EnumDependentServices(ServiceHandle, SERVICE_ACTIVE, Dependencies^, BytesNeeded, BytesNeeded, ServicesReturned);
+        if Result = ERROR_SERVICE_NOT_ACTIVE then
+          Result := 0;
 
-        if EnumerationSuccess and (ServicesReturned > 0) then
-        begin
-          for i := 1 to ServicesReturned do
-          begin
-            Result := StopService(Dependencies.lpServiceName, False, Timeout);
-
-            if Result <> 0 then
-              Break;
-
-            Inc(Dependencies);
-          end;
-        end
-        else
-          Result := System.GetLastError;
+        Inc(i);
       end;
 
-      if (ServicesEnumerated and (Result = 0)) or not ServicesEnumerated then
+      if Result = 0 then
       begin
         if ControlService(ServiceHandle, SERVICE_CONTROL_STOP, ServiceStatus) then
           Result := WaitForStatus(ServiceName, SERVICE_STOPPED, Timeout)
         else
-          Result := System.GetLastError
+          Result := GetLastError;
       end;
 
       CloseServiceHandle(ServiceHandle);
     end
     else
-      Result := System.GetLastError;
+      Result := GetLastError;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 
   if (Result = 0) and WaitForFileRelease then
     Result := ServiceControl.WaitForFileRelease(ServiceName, Timeout);
@@ -391,27 +825,27 @@ var
 begin
   ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
 
-  if ManagerHandle > 0 then
+  if ManagerHandle <> 0 then
   begin
     ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_PAUSE_CONTINUE);
 
-    if ServiceHandle > 0 then
+    if ServiceHandle <> 0 then
     begin
 
       if ControlService(ServiceHandle, SERVICE_CONTROL_PAUSE, ServiceStatus) then
         Result := WaitForStatus(ServiceName, SERVICE_PAUSED, Timeout)
       else
-        Result := System.GetLastError;
+        Result := GetLastError;
 
       CloseServiceHandle(ServiceHandle);
     end
     else
-      Result := System.GetLastError;
+      Result := GetLastError;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 end;
 
 function ContinueService(ServiceName: String; Timeout: Integer): Integer;
@@ -422,942 +856,332 @@ var
 begin
   ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
 
-  if ManagerHandle > 0 then
+  if ManagerHandle <> 0 then
   begin
     ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_PAUSE_CONTINUE);
 
-    if ServiceHandle > 0 then
+    if ServiceHandle <> 0 then
     begin
 
       if ControlService(ServiceHandle, SERVICE_CONTROL_CONTINUE, ServiceStatus) then
         Result := WaitForStatus(ServiceName, SERVICE_RUNNING, Timeout)
       else
-        Result := System.GetLastError;
+        Result := GetLastError;
 
       CloseServiceHandle(ServiceHandle);
     end
     else
-      Result := System.GetLastError;
+      Result := GetLastError;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 end;
 
 function GetServiceName(DisplayName: String; var Name: String): Integer;
 var
   ManagerHandle: SC_HANDLE;
-  ServiceName: PChar;
-  ServiceBuffer: Cardinal;
+  Buffer: String;
+  BufferLength: DWORD;
+  RequiredLength: DWORD;
+  Attempt: Integer;
 begin
-  Result := 0;
-
-  ServiceBuffer := 255;
-  ServiceName := StrAlloc(ServiceBuffer+1);
+  Name := '';
 
   ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
 
-  if ManagerHandle > 0 then
+  if ManagerHandle <> 0 then
   begin
-    if WinSvc.GetServiceKeyName(ManagerHandle, PChar(DisplayName), ServiceName, ServiceBuffer) then
-      Name := ServiceName
-    else
-      Result := System.GetLastError;
+    BufferLength := SERVICE_NAME_BUFFER_LENGTH;
+    Result := ERROR_INSUFFICIENT_BUFFER;
+    Attempt := 0;
+
+    while (Result = ERROR_INSUFFICIENT_BUFFER) and (Attempt < SERVICE_NAME_BUFFER_ATTEMPTS) do
+    begin
+      SetLength(Buffer, BufferLength);
+      RequiredLength := BufferLength;
+
+      if WinSvc.GetServiceKeyName(ManagerHandle, PChar(DisplayName), PChar(Buffer), RequiredLength) then
+      begin
+        Name := PChar(Buffer);
+        Result := 0;
+      end
+      else
+      begin
+        Result := GetLastError;
+
+        if RequiredLength >= BufferLength then
+          BufferLength := RequiredLength + 1
+        else
+          BufferLength := BufferLength * 2;
+      end;
+
+      Inc(Attempt);
+    end;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 end;
 
 function GetServiceDisplayName(ServiceName: String; var Name: String): Integer;
 var
   ManagerHandle: SC_HANDLE;
-  DisplayName: PChar;
-  ServiceBuffer: Cardinal;
+  Buffer: String;
+  BufferLength: DWORD;
+  RequiredLength: DWORD;
+  Attempt: Integer;
 begin
-  Result := 0;
-
-  ServiceBuffer := 255;
-  DisplayName := StrAlloc(ServiceBuffer+1);
+  Name := '';
 
   ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
 
-  if ManagerHandle > 0 then
+  if ManagerHandle <> 0 then
   begin
-    if WinSvc.GetServiceDisplayName(ManagerHandle, PChar(ServiceName), DisplayName, ServiceBuffer) then
-      Name := DisplayName
-    else
-      Result := System.GetLastError;
+    BufferLength := SERVICE_NAME_BUFFER_LENGTH;
+    Result := ERROR_INSUFFICIENT_BUFFER;
+    Attempt := 0;
+
+    while (Result = ERROR_INSUFFICIENT_BUFFER) and (Attempt < SERVICE_NAME_BUFFER_ATTEMPTS) do
+    begin
+      SetLength(Buffer, BufferLength);
+      RequiredLength := BufferLength;
+
+      if WinSvc.GetServiceDisplayName(ManagerHandle, PChar(ServiceName), PChar(Buffer), RequiredLength) then
+      begin
+        Name := PChar(Buffer);
+        Result := 0;
+      end
+      else
+      begin
+        Result := GetLastError;
+
+        if RequiredLength >= BufferLength then
+          BufferLength := RequiredLength + 1
+        else
+          BufferLength := BufferLength * 2;
+      end;
+
+      Inc(Attempt);
+    end;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 end;
 
 function GetServiceStatus(ServiceName: String; var Status: DWORD): Integer;
 var
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
   ServiceStatus: TServiceStatus;
 begin
-  Result := 0;
+  Result := QueryStatus(ServiceName, ServiceStatus);
 
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_STATUS);
-
-    if ServiceHandle > 0 then
-    begin
-      if QueryServiceStatus(ServiceHandle, ServiceStatus) then
-        Status := ServiceStatus.dwCurrentState
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
+  if Result = 0 then
+    Status := ServiceStatus.dwCurrentState
   else
-    Result := System.GetLastError;
+    Status := 0;
 end;
 
 function GetServiceBinaryPath(ServiceName: String; var BinaryPath: String): Integer;
 var
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  BytesNeeded: DWORD;
-  ServiceConfig: PQueryServiceConfig;
+  ConfigInfo: TServiceConfigInfo;
 begin
-  Result := 0;
-  ServiceConfig := nil;
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-
-      if not QueryServiceConfig(ServiceHandle, ServiceConfig, 0, BytesNeeded) and (System.GetLastError = ERROR_INSUFFICIENT_BUFFER) then
-      begin
-        GetMem(ServiceConfig, BytesNeeded);
-
-        if QueryServiceConfig(ServiceHandle, ServiceConfig, BytesNeeded, BytesNeeded) then
-          BinaryPath := ServiceConfig^.lpBinaryPathName
-        else
-          Result := System.GetLastError;
-
-        FreeMem(ServiceConfig);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
+  Result := QueryConfigInfo(ServiceName, ConfigInfo);
+  BinaryPath := ConfigInfo.BinaryPath;
 end;
 
 function GetServiceStartType(ServiceName: String; var StartType: DWORD): Integer;
 var
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  BytesNeeded: DWORD;
-  ServiceConfig: PQueryServiceConfig;
+  ConfigInfo: TServiceConfigInfo;
 begin
-  Result := 0;
-  ServiceConfig := nil;
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-
-      if not QueryServiceConfig(ServiceHandle, ServiceConfig, 0, BytesNeeded) and (System.GetLastError = ERROR_INSUFFICIENT_BUFFER) then
-      begin
-        GetMem(ServiceConfig, BytesNeeded);
-
-        if QueryServiceConfig(ServiceHandle, ServiceConfig, BytesNeeded, BytesNeeded) then
-          StartType := ServiceConfig^.dwStartType
-        else
-          Result := System.GetLastError;
-
-        FreeMem(ServiceConfig);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
-end;
-
-function GetServiceDescription(ServiceName: String; var Description: String): Integer;
-const
-  SERVICE_CONFIG_DESCRIPTION = 1;
-type
-  TServiceDescription = record
-    lpDescription: PAnsiChar;
-  end;
-  PServiceDescription = ^TServiceDescription;
-var
-  QueryServiceConfig2: function(hService: SC_HANDLE; dwInfoLevel: DWORD; pBuffer: Pointer; cbBufSize: DWORD; var cbBytesNeeded: Cardinal): BOOL; stdcall;
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
-  ServiceDescription: PServiceDescription;
-  BytesNeeded: Cardinal;
-begin
-  Result := 0;
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        @QueryServiceConfig2 := GetProcAddress(GetModuleHandle(advapi32), 'QueryServiceConfig2A');
-
-        if Assigned(@QueryServiceConfig2) then
-        begin
-
-          if not QueryServiceConfig2(ServiceHandle, SERVICE_CONFIG_DESCRIPTION, nil, 0, BytesNeeded) and (System.GetLastError = ERROR_INSUFFICIENT_BUFFER) then
-          begin
-            GetMem(ServiceDescription, BytesNeeded);
-
-            if QueryServiceConfig2(ServiceHandle, SERVICE_CONFIG_DESCRIPTION, ServiceDescription, BytesNeeded, BytesNeeded) then
-              Description := ServiceDescription.lpDescription
-            else
-              Result := System.GetLastError;
-
-            FreeMem(ServiceDescription);
-          end
-          else
-            Result := System.GetLastError;
-
-        end
-        else
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
+  Result := QueryConfigInfo(ServiceName, ConfigInfo);
+  StartType := ConfigInfo.StartType;
 end;
 
 function GetServiceLogon(ServiceName: String; var Username: String): Integer;
 var
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  BytesNeeded: DWORD;
-  ServiceConfig: PQueryServiceConfig;
+  ConfigInfo: TServiceConfigInfo;
 begin
-  Result := 0;
-  ServiceConfig := nil;
+  Result := QueryConfigInfo(ServiceName, ConfigInfo);
+  Username := ConfigInfo.ServiceStartName;
+end;
 
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT);
+function GetServiceDescription(ServiceName: String; var Description: String): Integer;
+var
+  Buffer: Pointer;
+begin
+  Description := '';
 
-  if ManagerHandle > 0 then
+  Result := QueryConfig2(ServiceName, SERVICE_CONFIG_DESCRIPTION, Buffer);
+
+  if Buffer <> nil then
   begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-
-      if not QueryServiceConfig(ServiceHandle, ServiceConfig, 0, BytesNeeded) and (System.GetLastError = ERROR_INSUFFICIENT_BUFFER) then
-      begin
-        GetMem(ServiceConfig, BytesNeeded);
-
-        if QueryServiceConfig(ServiceHandle, ServiceConfig, BytesNeeded, BytesNeeded) then
-          Username := ServiceConfig^.lpServiceStartName
-        else
-          Result := System.GetLastError;
-
-        FreeMem(ServiceConfig);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
+    Description := PServiceDescriptionW(Buffer)^.lpDescription;
+    FreeMem(Buffer);
+  end;
 end;
 
 function GetServiceFailure(ServiceName: String; var ResetPeriod: DWORD;
   var RebootMessage: String; var Command: String; var Action1: Integer; var ActionDelay1: DWORD;
   var Action2: Integer; var ActionDelay2: DWORD; var Action3: Integer; var ActionDelay3: DWORD): Integer;
-const
-  SERVICE_CONFIG_FAILURE_ACTIONS = 2;
-type
-  TServiceAction = record
-    aType: DWORD;
-    Delay: DWORD;
-  end;
-
-  TServiceActions = array[0..2] of TServiceAction;
-
-  TServiceFailureAction = record
-    dwResetPeriod: DWORD;
-    lpRebootMsg: PWideChar;
-    lpCommand: PWideChar;
-    cActions: DWORD;
-    lpsaActions: ^TServiceActions;
-  end;
-  PServiceFailureAction = ^TServiceFailureAction;
 var
-  QueryServiceConfig2: function(hService: SC_HANDLE; dwInfoLevel: DWORD; pBuffer: Pointer; cbBufSize: DWORD; var cbBytesNeeded: Cardinal): BOOL; stdcall;
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
-  ServiceFailureAction: PServiceFailureAction;
-  BytesNeeded: Cardinal;
+  Buffer: Pointer;
+  FailureActions: PServiceFailureActionsW;
 begin
-  Result := 0;
+  ResetPeriod := 0;
+  RebootMessage := '';
+  Command := '';
+  Action1 := 0;
+  ActionDelay1 := 0;
+  Action2 := 0;
+  ActionDelay2 := 0;
+  Action3 := 0;
+  ActionDelay3 := 0;
 
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
+  Result := QueryConfig2(ServiceName, SERVICE_CONFIG_FAILURE_ACTIONS, Buffer);
 
-  if ManagerHandle > 0 then
+  if Buffer <> nil then
   begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
+    FailureActions := PServiceFailureActionsW(Buffer);
 
-    if ServiceHandle > 0 then
+    ResetPeriod := FailureActions^.dwResetPeriod;
+    RebootMessage := FailureActions^.lpRebootMsg;
+    Command := FailureActions^.lpCommand;
+
+    if (FailureActions^.cActions >= 1) and (FailureActions^.lpsaActions <> nil) then
     begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
+      Action1 := FailureActions^.lpsaActions^[0].aType;
+      ActionDelay1 := FailureActions^.lpsaActions^[0].Delay;
+    end;
 
-      if LockHandle <> nil then
-      begin
-        // Unicode must be used because the ANSI function returns an invalid buffer
-        @QueryServiceConfig2 := GetProcAddress(GetModuleHandle(advapi32), 'QueryServiceConfig2W');
+    if (FailureActions^.cActions >= 2) and (FailureActions^.lpsaActions <> nil) then
+    begin
+      Action2 := FailureActions^.lpsaActions^[1].aType;
+      ActionDelay2 := FailureActions^.lpsaActions^[1].Delay;
+    end;
 
-        if Assigned(@QueryServiceConfig2) then
-        begin
+    if (FailureActions^.cActions >= 3) and (FailureActions^.lpsaActions <> nil) then
+    begin
+      Action3 := FailureActions^.lpsaActions^[2].aType;
+      ActionDelay3 := FailureActions^.lpsaActions^[2].Delay;
+    end;
 
-          if not QueryServiceConfig2(ServiceHandle, SERVICE_CONFIG_FAILURE_ACTIONS, nil, 0, BytesNeeded) and (System.GetLastError = ERROR_INSUFFICIENT_BUFFER) then
-          begin
-            GetMem(ServiceFailureAction, BytesNeeded);
-
-            if QueryServiceConfig2(ServiceHandle, SERVICE_CONFIG_FAILURE_ACTIONS, ServiceFailureAction, BytesNeeded, BytesNeeded) then
-            begin
-              ResetPeriod := ServiceFailureAction.dwResetPeriod;
-              RebootMessage := ServiceFailureAction.lpRebootMsg;
-              Command :=ServiceFailureAction.lpCommand;
-
-              if ServiceFailureAction.cActions >= 1 then
-              begin
-                Action1 := ServiceFailureAction.lpsaActions[0].aType;
-                ActionDelay1 := ServiceFailureAction.lpsaActions[0].Delay;
-              end;
-
-              if ServiceFailureAction.cActions >= 2 then
-              begin
-                Action2 := ServiceFailureAction.lpsaActions[1].aType;
-                ActionDelay2 := ServiceFailureAction.lpsaActions[1].Delay;
-              end;
-
-              if ServiceFailureAction.cActions >= 3 then
-              begin
-                Action3 := ServiceFailureAction.lpsaActions[2].aType;
-                ActionDelay3 := ServiceFailureAction.lpsaActions[2].Delay;
-              end;
-            end
-            else
-              Result := System.GetLastError;
-
-            FreeMem(ServiceFailureAction);
-          end
-          else
-            Result := System.GetLastError;
-
-        end
-        else
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
-
+    FreeMem(Buffer);
+  end;
 end;
 
 function GetServiceFailureFlag(ServiceName: String; var FailureActionsOnNonCrashFailures: Boolean): Integer;
-const
-  SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = 4;
-type
-
-  TServiceFailureActionsFlag = record
-    fFailureActionsOnNonCrashFailures: BOOL;
-  end;
-  PServiceFailureActionsFlag = ^TServiceFailureActionsFlag;
-
 var
-  QueryServiceConfig2: function(hService: SC_HANDLE; dwInfoLevel: DWORD; pBuffer: Pointer; cbBufSize: DWORD; var cbBytesNeeded: Cardinal): BOOL; stdcall;
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
-  ServiceFailureActionsFlag: PServiceFailureActionsFlag;
-  BytesNeeded: Cardinal;
+  Buffer: Pointer;
 begin
-  Result := 0;
+  FailureActionsOnNonCrashFailures := False;
 
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
+  Result := QueryConfig2(ServiceName, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, Buffer);
 
-  if ManagerHandle > 0 then
+  if Buffer <> nil then
   begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        // Unicode must be used because the ANSI function returns an invalid buffer
-        @QueryServiceConfig2 := GetProcAddress(GetModuleHandle(advapi32), 'QueryServiceConfig2W');
-
-        if Assigned(@QueryServiceConfig2) then
-        begin
-
-          if not QueryServiceConfig2(ServiceHandle, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, nil, 0, BytesNeeded) and (System.GetLastError = ERROR_INSUFFICIENT_BUFFER) then
-          begin
-            GetMem(ServiceFailureActionsFlag, BytesNeeded);
-
-            if QueryServiceConfig2(ServiceHandle, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, ServiceFailureActionsFlag, BytesNeeded, BytesNeeded) then
-              FailureActionsOnNonCrashFailures := Boolean(ServiceFailureActionsFlag.fFailureActionsOnNonCrashFailures)
-            else
-              Result := System.GetLastError;
-
-            FreeMem(ServiceFailureActionsFlag);
-          end
-          else
-            Result := System.GetLastError;
-
-        end
-        else
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
-
+    FailureActionsOnNonCrashFailures := PServiceConfigFlag(Buffer)^.Enabled <> 0;
+    FreeMem(Buffer);
+  end;
 end;
 
 function GetServiceDelayedAutoStartInfo(ServiceName: String; var DelayedAutostart: Boolean): Integer;
-const
-  SERVICE_CONFIG_DELAYED_AUTO_START_INFO = 3;
-type
+var
+  Buffer: Pointer;
+begin
+  DelayedAutostart := False;
 
-  TServiceDelayedAutoStartInfo = record
-    fDelayedAutostart: BOOL;
+  Result := QueryConfig2(ServiceName, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, Buffer);
+
+  if Buffer <> nil then
+  begin
+    DelayedAutostart := PServiceConfigFlag(Buffer)^.Enabled <> 0;
+    FreeMem(Buffer);
   end;
-  PServiceDelayedAutoStartInfo = ^TServiceDelayedAutoStartInfo;
-
-var
-  QueryServiceConfig2: function(hService: SC_HANDLE; dwInfoLevel: DWORD; pBuffer: Pointer; cbBufSize: DWORD; var cbBytesNeeded: Cardinal): BOOL; stdcall;
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
-  ServiceDelayedAutoStartInfo: PServiceDelayedAutoStartInfo;
-  BytesNeeded: Cardinal;
-begin
-  Result := 0;
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_QUERY_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        // Unicode must be used because the ANSI function returns an invalid buffer
-        @QueryServiceConfig2 := GetProcAddress(GetModuleHandle(advapi32), 'QueryServiceConfig2W');
-
-        if Assigned(@QueryServiceConfig2) then
-        begin
-
-          if not QueryServiceConfig2(ServiceHandle, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, nil, 0, BytesNeeded) and (System.GetLastError = ERROR_INSUFFICIENT_BUFFER) then
-          begin
-            GetMem(ServiceDelayedAutoStartInfo, BytesNeeded);
-
-            if QueryServiceConfig2(ServiceHandle, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, ServiceDelayedAutoStartInfo, BytesNeeded, BytesNeeded) then
-              DelayedAutostart := Boolean(ServiceDelayedAutoStartInfo.fDelayedAutostart)
-            else
-              Result := System.GetLastError;
-
-            FreeMem(ServiceDelayedAutoStartInfo);
-          end
-          else
-            Result := System.GetLastError;
-
-        end
-        else
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
-
 end;
-    
+
 function SetServiceDescription(ServiceName: String; Description: String): Integer;
-const
-  SERVICE_CONFIG_DESCRIPTION = 1;
 var
-  ChangeServiceConfig2: function(hService: SC_HANDLE; dwInfoLevel: DWORD; lpInfo: Pointer): BOOL; stdcall;
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
+  WideDescription: WideString;
+  ServiceDescription: TServiceDescriptionW;
 begin
-  Result := 0;
+  WideDescription := Description;
+  ServiceDescription.lpDescription := WideTextPointer(WideDescription);
 
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_CHANGE_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        @ChangeServiceConfig2 := GetProcAddress(GetModuleHandle(advapi32), 'ChangeServiceConfig2A');
-
-        if Assigned(@ChangeServiceConfig2) then
-        begin
-          if not ChangeServiceConfig2(ServiceHandle, SERVICE_CONFIG_DESCRIPTION, @Description) then
-            Result := System.GetLastError;
-        end
-        else
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
+  Result := ChangeConfig2(ServiceName, SERVICE_CONFIG_DESCRIPTION, @ServiceDescription, SERVICE_CHANGE_CONFIG);
 end;
 
 function SetServiceStartType(ServiceName: String; StartType: DWORD): Integer;
-var
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
 begin
-  Result := 0;
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_CHANGE_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        if not ChangeServiceConfig(ServiceHandle, SERVICE_NO_CHANGE, StartType, SERVICE_NO_CHANGE, nil, nil, nil, nil, nil, nil, nil) then
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
+  Result := ChangeConfig(ServiceName, StartType, nil, nil, nil);
 end;
 
 function SetServiceLogon(ServiceName: String; Username: String; Password: String): Integer;
-var
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
 begin
-  Result := 0;
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
-
-  if Pos('\', Username) = 0 then
-    Username := '.\' + Username;
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_CHANGE_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        if not ChangeServiceConfig(ServiceHandle, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, nil, nil, nil, nil, PChar(Username), PChar(Password), nil) then
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
+  if Username = '' then
+    Result := ERROR_INVALID_PARAMETER
   else
-    Result := System.GetLastError;
+    Result := ChangeConfig(ServiceName, SERVICE_NO_CHANGE, nil, PChar(NormalizeAccountName(Username)), PChar(Password));
 end;
 
 function SetServiceBinaryPath(ServiceName: String; BinaryPath: String): Integer;
-var
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
 begin
-  Result := 0;
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_CHANGE_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        if not ChangeServiceConfig(ServiceHandle, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, PChar(BinaryPath), nil, nil, nil, nil, nil, nil) then
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
+  Result := ChangeConfig(ServiceName, SERVICE_NO_CHANGE, PChar(BinaryPath), nil, nil);
 end;
 
 function SetServiceFailure(ServiceName: String; ResetPeriod: DWORD;
   RebootMessage: String; Command: String; Action1: Integer; ActionDelay1: DWORD;
   Action2: Integer; ActionDelay2: DWORD; Action3: Integer; ActionDelay3: DWORD): Integer;
-const
-  SERVICE_CONFIG_FAILURE_ACTIONS = 2;
-  SC_ACTION_RESTART = 1;
-type
-
-  TServiceAction = record
-    aType: DWORD;
-    Delay: DWORD;
-  end;
-
-  TServiceActions = array[0..2] of TServiceAction;
-
-  TServiceFailureAction = record
-    dwResetPeriod: DWORD;
-    lpRebootMsg: PAnsiChar;
-    lpCommand: PAnsiChar;
-    cActions: DWORD;
-    lpsaActions: ^TServiceActions;
-  end;
-
 var
-  ChangeServiceConfig2: function(hService: SC_HANDLE; dwInfoLevel: DWORD; lpInfo: Pointer): BOOL; stdcall;
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
-  ServiceFailureAction: TServiceFailureAction;
+  FailureActions: TServiceFailureActionsW;
   ServiceActions: TServiceActions;
-  ServiceAccessType: Integer;
+  WideRebootMessage: WideString;
+  WideCommand: WideString;
+  ServiceAccessType: DWORD;
 begin
-  Result := 0;
-
   if (Action1 = SC_ACTION_RESTART) or (Action2 = SC_ACTION_RESTART) or (Action3 = SC_ACTION_RESTART) then
     ServiceAccessType := SERVICE_CHANGE_CONFIG or SERVICE_START
   else
     ServiceAccessType := SERVICE_CHANGE_CONFIG;
 
-  ServiceActions[0].aType := Action1;
+  ServiceActions[0].aType := DWORD(Action1);
   ServiceActions[0].Delay := ActionDelay1;
-  ServiceActions[1].aType := Action2;
+  ServiceActions[1].aType := DWORD(Action2);
   ServiceActions[1].Delay := ActionDelay2;
-  ServiceActions[2].aType := Action3;
+  ServiceActions[2].aType := DWORD(Action3);
   ServiceActions[2].Delay := ActionDelay3;
 
-  ServiceFailureAction.dwResetPeriod := ResetPeriod;
-  ServiceFailureAction.lpRebootMsg := PAnsiChar(RebootMessage);
-  ServiceFailureAction.lpCommand := PAnsiChar(Command);
-  ServiceFailureAction.cActions := Length(ServiceActions);
-  ServiceFailureAction.lpsaActions := @ServiceActions;
+  WideRebootMessage := RebootMessage;
+  WideCommand := Command;
 
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
+  FailureActions.dwResetPeriod := ResetPeriod;
+  FailureActions.lpRebootMsg := WideTextPointer(WideRebootMessage);
+  FailureActions.lpCommand := WideTextPointer(WideCommand);
+  FailureActions.cActions := FAILURE_ACTION_COUNT;
+  FailureActions.lpsaActions := @ServiceActions;
 
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), ServiceAccessType);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        @ChangeServiceConfig2 := GetProcAddress(GetModuleHandle(advapi32), 'ChangeServiceConfig2A');
-
-        if Assigned(@ChangeServiceConfig2) then
-        begin
-          if not ChangeServiceConfig2(ServiceHandle, SERVICE_CONFIG_FAILURE_ACTIONS, @ServiceFailureAction) then
-            Result := System.GetLastError;
-        end
-        else
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
-
+  Result := ChangeConfig2(ServiceName, SERVICE_CONFIG_FAILURE_ACTIONS, @FailureActions, ServiceAccessType);
 end;
 
 function SetServiceFailureFlag(ServiceName: String; FailureActionsOnNonCrashFailures: Boolean): Integer;
-const
-  SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = 4;
-type
-
-  TServiceFailureActionsFlag = record
-    fFailureActionsOnNonCrashFailures: BOOL;
-  end;
-
 var
-  ChangeServiceConfig2: function(hService: SC_HANDLE; dwInfoLevel: DWORD; lpInfo: Pointer): BOOL; stdcall;
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
-  ServiceFailureActionsFlag: TServiceFailureActionsFlag;
+  ServiceConfigFlag: TServiceConfigFlag;
 begin
-  Result := 0;
+  ServiceConfigFlag.Enabled := Ord(FailureActionsOnNonCrashFailures);
 
-  DWord(ServiceFailureActionsFlag.fFailureActionsOnNonCrashFailures) := DWord(FailureActionsOnNonCrashFailures);
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_CHANGE_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        @ChangeServiceConfig2 := GetProcAddress(GetModuleHandle(advapi32), 'ChangeServiceConfig2A');
-
-        if Assigned(@ChangeServiceConfig2) then
-        begin
-          if not ChangeServiceConfig2(ServiceHandle, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, @ServiceFailureActionsFlag) then
-             Result := System.GetLastError;
-        end
-        else
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
-    
+  Result := ChangeConfig2(ServiceName, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, @ServiceConfigFlag, SERVICE_CHANGE_CONFIG);
 end;
 
 function SetServiceDelayedAutoStartInfo(ServiceName: String; DelayedAutostart: Boolean): Integer;
-const
-  SERVICE_CONFIG_DELAYED_AUTO_START_INFO = 3;
-type
-
-  TServiceDelayedAutoStartInfo = record
-    fDelayedAutostart: BOOL;
-  end;
-  
 var
-  ChangeServiceConfig2: function(hService: SC_HANDLE; dwInfoLevel: DWORD; lpInfo: Pointer): BOOL; stdcall;
-  ManagerHandle: SC_HANDLE;
-  ServiceHandle: SC_HANDLE;
-  LockHandle: SC_LOCK;
-  ServiceDelayedAutoStartInfo: TServiceDelayedAutoStartInfo;
+  ServiceConfigFlag: TServiceConfigFlag;
 begin
-  Result := 0;
+  ServiceConfigFlag.Enabled := Ord(DelayedAutostart);
 
-  DWord(ServiceDelayedAutoStartInfo.fDelayedAutostart) := DWord(DelayedAutostart);
-
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_LOCK);
-
-  if ManagerHandle > 0 then
-  begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_CHANGE_CONFIG);
-
-    if ServiceHandle > 0 then
-    begin
-      LockHandle := LockServiceDatabase(ManagerHandle);
-
-      if LockHandle <> nil then
-      begin
-        @ChangeServiceConfig2 := GetProcAddress(GetModuleHandle(advapi32), 'ChangeServiceConfig2A');
-
-        if Assigned(@ChangeServiceConfig2) then
-        begin
-          if not ChangeServiceConfig2(ServiceHandle, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, @ServiceDelayedAutoStartInfo) then
-             Result := System.GetLastError;
-        end
-        else
-          Result := System.GetLastError;
-
-        UnlockServiceDatabase(LockHandle);
-      end
-      else
-        Result := System.GetLastError;
-
-      CloseServiceHandle(ServiceHandle);
-    end
-    else
-      Result := System.GetLastError;
-
-    CloseServiceHandle(ManagerHandle);
-  end
-  else
-    Result := System.GetLastError;
-    
+  Result := ChangeConfig2(ServiceName, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, @ServiceConfigFlag, SERVICE_CHANGE_CONFIG);
 end;
 
 function ServiceIsRunning(ServiceName: String; var IsRunning: Boolean): Integer;
@@ -1397,11 +1221,34 @@ begin
 end;
 
 function RestartService(ServiceName: String; ServiceArguments: String; Timeout: Integer): Integer;
+var
+  DependentServices: TServiceNames;
+  i: Integer;
 begin
-  Result := StopService(ServiceName, False, Timeout);
+  Result := GetActiveDependents(ServiceName, DependentServices);
+
+  if Result = 0 then
+  begin
+    Result := StopService(ServiceName, False, Timeout);
+
+    if Result = ERROR_SERVICE_NOT_ACTIVE then
+      Result := 0;
+  end;
 
   if Result = 0 then
     Result := StartService(ServiceName, ServiceArguments, Timeout);
+
+  i := Length(DependentServices) - 1;
+
+  while (Result = 0) and (i >= 0) do
+  begin
+    Result := StartService(DependentServices[i], '', Timeout);
+
+    if Result = ERROR_SERVICE_ALREADY_RUNNING then
+      Result := 0;
+
+    Dec(i);
+  end;
 end;
 
 function InstallService(ServiceName, DisplayName: String; ServiceType: DWORD;
@@ -1410,18 +1257,21 @@ function InstallService(ServiceName, DisplayName: String; ServiceType: DWORD;
 var
   ManagerHandle: SC_HANDLE;
   ServiceHandle: SC_HANDLE;
+  DependencyList: String;
   PDependencies: PChar;
   PUsername: PChar;
   PPassword: PChar;
 const
-  ReplaceDelimitter: String = '/';
+  ReplaceDelimiter: String = '/';
 
   function Replace(Value: String): String;
   begin
-    while Pos(ReplaceDelimitter, Value) <> 0 do
+    Result := '';
+
+    while Pos(ReplaceDelimiter, Value) <> 0 do
     begin
-      Result := Result + Copy(Value, 1, Pos(ReplaceDelimitter, Value) -1) + Chr(0);
-      Delete(Value, 1, Pos(ReplaceDelimitter, Value));
+      Result := Result + Copy(Value, 1, Pos(ReplaceDelimiter, Value) -1) + Chr(0);
+      Delete(Value, 1, Pos(ReplaceDelimiter, Value));
     end;
 
     Result := Result + Value + Chr(0) + Chr(0);
@@ -1429,13 +1279,18 @@ const
 
 begin
   Result := 0;
-  
+
   if Dependencies = '' then
     PDependencies := nil
   else
-    PDependencies := PChar(Replace(Dependencies));
+  begin
+    DependencyList := Replace(Dependencies);
+    PDependencies := PChar(DependencyList);
+  end;
 
-  if UserName = '' then
+  Username := NormalizeAccountName(Username);
+
+  if Username = '' then
     PUsername := nil
   else
     PUsername := PChar(Username);
@@ -1445,14 +1300,14 @@ begin
   else
     PPassword := PChar(Password);
 
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_ALL_ACCESS);
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT or SC_MANAGER_CREATE_SERVICE);
 
-  if ManagerHandle > 0 then
+  if ManagerHandle <> 0 then
   begin
     ServiceHandle := CreateService(ManagerHandle,
                                    PChar(ServiceName),
                                    PChar(DisplayName),
-                                   SERVICE_START or SERVICE_QUERY_STATUS or _DELETE,
+                                   SERVICE_QUERY_STATUS,
                                    ServiceType,
                                    StartType,
                                    SERVICE_ERROR_NORMAL,
@@ -1466,12 +1321,12 @@ begin
     if ServiceHandle <> 0 then
       CloseServiceHandle(ServiceHandle)
     else
-      Result := System.GetLastError;
+      Result := GetLastError;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 end;
 
 function RemoveService(ServiceName: String): Integer;
@@ -1479,41 +1334,38 @@ var
   ManagerHandle: SC_HANDLE;
   ServiceHandle: SC_HANDLE;
   LockHandle: SC_LOCK;
-  Deleted: Boolean;
 begin
   Result := 0;
-  
-  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_ALL_ACCESS);
 
-  if ManagerHandle > 0 then
+  ManagerHandle := OpenSCManager('', nil, SC_MANAGER_CONNECT or SC_MANAGER_LOCK);
+
+  if ManagerHandle <> 0 then
   begin
-    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), SERVICE_ALL_ACCESS);
+    ServiceHandle := OpenService(ManagerHandle, PChar(ServiceName), _DELETE);
 
-    if ServiceHandle > 0 then
+    if ServiceHandle <> 0 then
     begin
       LockHandle := LockServiceDatabase(ManagerHandle);
 
       if LockHandle <> nil then
       begin
-        Deleted := DeleteService(ServiceHandle);
-
-        if not Deleted then
-          Result := System.GetLastError;
+        if not DeleteService(ServiceHandle) then
+          Result := GetLastError;
 
         UnlockServiceDatabase(LockHandle);
       end
       else
-        Result := System.GetLastError;
+        Result := GetLastError;
 
       CloseServiceHandle(ServiceHandle);
     end
     else
-      Result := System.GetLastError;
+      Result := GetLastError;
 
     CloseServiceHandle(ManagerHandle);
   end
   else
-    Result := System.GetLastError;
+    Result := GetLastError;
 end;
 
 function GetErrorMessage(ErrorCode: Integer): String;
