@@ -110,21 +110,22 @@ this technique should not be used in new code. See for more information:
 
 **`dependencies`** – Needed services, controls which services have to be started before this one; use the forward slash `/` to add more than one service
 
-**`account`** – The username/account which should be used
+**`account`** – The username/account which should be used.
+Note: A local account can be given as `.\UserName` or `UserName`; a name without domain gets the prefix `.\` automatically.
 
 **`password`** – Password of the aforementioned account to be able to logon as a service.
-Note: If you do not specify account/password, the local system account will be used to run the service.
+Note: If you do not specify account/password in `InstallService`, the local system account will be used to run the service. `SetServiceLogon` requires an account; use `LocalSystem` to switch a service back to the local system account.
 
 **`arguments`** – Arguments passed to the service main function.
 Note: Driver services do not receive these arguments.
 
-**`reset_period`** – The time after which to reset the failure count to zero if there are no failures, in seconds. Specify 0 (INFINITE) to indicate that this value should never be reset
+**`reset_period`** – The time after which to reset the failure count to zero if there are no failures, in seconds. Specify 4294967295 (INFINITE) to indicate that this value should never be reset
 
 **`reboot_message`** – The message to be broadcast to server users before rebooting
 
 **`command`** – The command line of the process to execute in response to the `SC_ACTION_RUN_COMMAND` service controller action. This process runs under the same account as the service
 
-**`timeout`** – Timeout in seconds of the function
+**`timeout`** – Timeout in seconds of the function (0 or greater)
 
 **`action_type_x`** – One of the following codes for the action to be performed
 
@@ -232,7 +233,7 @@ If `SERVICE_WIN32_SHARE_PROCESS` is used this option should only be set to `WAIT
   Pop $1 ; returns the displayname of the service
 
 ; Get the servicename of a service by the displayname
-  SimpleSC::GetServiceName "MyService"
+  SimpleSC::GetServiceName "My Service Display Name"
   Pop $0 ; returns an errorcode (<>0) otherwise success (0)
   Pop $1 ; returns the servicename of the service
 
@@ -299,11 +300,11 @@ If `SERVICE_WIN32_SHARE_PROCESS` is used this option should only be set to `WAIT
 ; Sets the service logon to a user and grant the user the "SeServiceLogonPrivilege"
   SimpleSC::SetServiceLogon "MyService" "MyServiceUser" "MyServiceUserPassword"
   Pop $0 ; returns an errorcode (<>0) otherwise success (0)
-  IntCmp $0 0 +1 Done Done ; If successful grant the service logon privilege to "MyServiceUser"
+  IntCmp $0 0 +1 LogonDone LogonDone ; If successful grant the service logon privilege to "MyServiceUser"
     ; Note: Every serviceuser must have the ServiceLogonPrivilege to start the service
     SimpleSC::GrantServiceLogonPrivilege "MyServiceUser"
     Pop $0 ; returns an errorcode (<>0) otherwise success (0)
-  Done:
+  LogonDone:
 
 ; Sets the service failure configuration - First action: Restart the service after one minute - Second action: Reboot the computer after five minutes
   SimpleSC::SetServiceFailure "MyService" "0" "" "" "1" "60000" "2" "300000" "0" "0"
@@ -339,12 +340,12 @@ If `SERVICE_WIN32_SHARE_PROCESS` is used this option should only be set to `WAIT
 ; Show the error message if a function fails
   SimpleSC::StopService "MyService" 1 30
   Pop $0 ; returns an errorcode (<>0) otherwise success (0)
-  IntCmp $0 0 Done +1 +1
+  IntCmp $0 0 StopDone +1 +1
     Push $0
     SimpleSC::GetErrorMessage
     Pop $0
     MessageBox MB_OK|MB_ICONSTOP "Stopping fails - Reason: $0"
-  Done:
+  StopDone:
 ```
 
 ## Important Notes
@@ -354,7 +355,11 @@ If `SERVICE_WIN32_SHARE_PROCESS` is used this option should only be set to `WAIT
 - The functions `GetServiceDescription`, `SetServiceDescription`, `GetServiceFailure` and `SetServiceFailure` are only available on systems higher than Windows NT.
 - The functions `GetServiceFailureFlag`, `SetServiceFailureFlag`, `GetServiceDelayedAutoStartInfo` and `SetServiceDelayedAutoStartInfo` are only available on systems higher than Windows 2003.
 - If you change the logon of a service to a new user you have to grant him the Service Logon Privilege. Otherwise the service cannot be started by the user you have assigned.
-- The functions `StartService`, `StopService`, `PauseService` and `ContinueService` use a timeout of 30 seconds. This means the function must be executed within 30 seconds, otherwise the functions will return an error.
+- The functions `StartService`, `StopService`, `PauseService`, `ContinueService` and `RestartService` wait up to the given timeout for the new service state, otherwise they return the error code 1053. If a service stops while it is being started, the functions return the exit code of the service immediately.
+- Invalid parameters, for example a timeout that is not a number, return the error code 87 (`ERROR_INVALID_PARAMETER`) without changing the service. Every function always returns the documented number of values.
+- `StopService` stops running dependent services first. `RestartService` also starts a stopped service and starts the dependent services again that were running before.
+- `SetServiceLogon` with an empty account returns the error code 87 and does not change the service. Pass `LocalSystem` to switch the service back to the local system account.
+- `GrantServiceLogonPrivilege` and `RemoveServiceLogonPrivilege` return Windows error codes, so `GetErrorMessage` can explain them. Removing a right that is not granted returns success.
 
 ## Building from Source
 
@@ -363,9 +368,37 @@ The ANSI and Unicode variants are separate code bases.
 | Variant | Folder | Project | Created with |
 | --- | --- | --- | --- |
 | ANSI | [`src/ansi`](src/ansi) | `SimpleSC.dpr` | Delphi 6 |
-| Unicode | [`src/unicode`](src/unicode) | `SimpleSC.dproj` | Delphi 10.3 Rio |
+| Unicode | [`src/unicode`](src/unicode) | `SimpleSC.dproj` | Delphi 13 (Community Edition is sufficient) |
 
-Both variants build a 32-bit `SimpleSC.dll`.
+Both variants build a 32-bit `SimpleSC.dll` into [`output/ansi`](output/ansi) and
+[`output/unicode`](output/unicode); the compiled units go to the `dcu` subfolder.
+
+The scripts `build-delphi6.bat` and `build-delphi13.bat` build the ANSI and the Unicode
+variant from the command line. Adjust the Delphi installation folder at the top of each script
+if needed. `build-delphi6.bat` calls the Delphi 6 command line compiler. `build-delphi13.bat`
+uses the documented IDE switch `bds.exe -b` (AutoBuild), so it also works with the Delphi
+Community Edition, which has no command line compiler; the IDE builds the project, writes the
+messages to `output\unicode\SimpleSC-build.log` and closes again.
+
+After a successful build both scripts run the tests of the built variant (see below). Set `RUN_TESTS=0`
+at the top of a script to skip them. On a build or test error the console window stays open
+until a key is pressed.
+
+## Tests
+
+The folder [`tests`](tests) contains an NSIS test installer that calls every plugin function
+and checks the results, the error handling and the NSIS stack. It installs its own test
+services (a small .NET service from [`tests/TestService`](tests/TestService)), runs them and
+removes them again. The test installer is built and run for the ANSI and the Unicode plugin by
+[`tests/run-tests.ps1`](tests/run-tests.ps1). NSIS 3 and the .NET Framework 4 must be
+installed; the test installers ask for administrator rights.
+
+```
+powershell -ExecutionPolicy Bypass -File tests\run-tests.ps1
+```
+
+By default the script expects the built DLLs in `output\ansi` and `output\unicode`. Other locations
+can be passed with `-AnsiPluginDll` and `-UnicodePluginDll`.
 
 ## License
 
