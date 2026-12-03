@@ -41,8 +41,8 @@ MaxStackSize=1048576
 ImageBase=4194304
 ExeDescription=
 [Directories]
-OutputDir=
-UnitOutputDir=
+OutputDir=..\..\output\ansi
+UnitOutputDir=..\..\output\ansi\dcu
 PackageDLLOutputDir=
 PackageDCPOutputDir=
 SearchPath=
