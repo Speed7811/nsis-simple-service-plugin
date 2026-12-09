@@ -385,13 +385,13 @@ at the top of a script to skip them. On a build or test error the console window
 until a key is pressed.
 
 Before the tests run, both scripts sign the built DLL with the code signing certificate on a
-YubiKey. The signing uses [`tools/Sign.ps1`](tools/Sign.ps1) with [Jsign](https://ebourg.github.io/jsign/)
-(`tools/jsign-7.6.jar`, needs Java) and the public certificate `tools/Certificate.pem`; it signs with
+YubiKey. The signing uses [`signing/Sign.ps1`](signing/Sign.ps1) with [Jsign](https://ebourg.github.io/jsign/)
+(`signing/jsign-7.6.jar`, needs Java) and the public certificate `signing/Certificate.pem`; it signs with
 SHA-1 and SHA-256 and adds a timestamp. The YubiKey PIN is asked for on every run unless it was saved
 once for the current Windows user:
 
 ```
-powershell -ExecutionPolicy Bypass -File tools\Sign.ps1 -SavePin
+powershell -ExecutionPolicy Bypass -File signing\Sign.ps1 -SavePin
 ```
 
 Set `CODE_SIGNING=0` at the top of a script to build without signing. `release.bat` only packs
