@@ -8,14 +8,11 @@ set "ANSI_OUTPUT_DIR=%~dp0output\ansi"
 set "UNICODE_OUTPUT_DIR=%~dp0output\unicode"
 
 set "VERSION=%~1"
+if "%VERSION%"=="" set /p "VERSION=Version (empty to cancel): "
+if "%VERSION%"=="" exit /b 0
 set "ANSI_PACKAGE=%DIST_DIR%\%PACKAGE_NAME%_%VERSION%_ANSI.zip"
 set "UNICODE_PACKAGE=%DIST_DIR%\%PACKAGE_NAME%_%VERSION%_Unicode.zip"
 set "RELEASE_NOTES=%DIST_DIR%\release-notes-%VERSION%.md"
-
-if "%VERSION%"=="" (
-  echo Usage: release.bat version, for example: release.bat 1.31
-  goto failed
-)
 
 if not "%~2"=="elevated" (
   net session >nul 2>&1
