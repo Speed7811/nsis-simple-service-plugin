@@ -10,6 +10,10 @@ set "RUN_TESTS=1"
 set "TEST_VARIANT=ANSI"
 set "MAKENSIS_PATH="
 set "TEST_SCRIPT=%~dp0tests\run-tests.ps1"
+set "CODE_SIGNING=1"
+set "SIGN_SCRIPT=%~dp0tools\Sign.ps1"
+set "SIGN_JSIGN_JAR=%~dp0tools\jsign-7.6.jar"
+set "SIGN_OPTIONS=-WithSha1"
 
 if "%RUN_TESTS%"=="1" if not "%~1"=="elevated" (
   net session >nul 2>&1
@@ -48,6 +52,16 @@ if not exist "%OUTPUT_DIR%\%PROJECT_NAME%.dll" (
 )
 
 echo Built "%OUTPUT_DIR%\%PROJECT_NAME%.dll"
+
+if "%CODE_SIGNING%"=="1" (
+  echo.
+  echo Signing "%OUTPUT_DIR%\%PROJECT_NAME%.dll", enter the PIN of the YubiKey when asked...
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%SIGN_SCRIPT%" -JsignJar "%SIGN_JSIGN_JAR%" %SIGN_OPTIONS% "%OUTPUT_DIR%\%PROJECT_NAME%.dll"
+  if errorlevel 1 (
+    echo Signing failed.
+    goto failed
+  )
+)
 
 if not "%RUN_TESTS%"=="1" exit /b 0
 

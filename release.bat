@@ -3,13 +3,6 @@ setlocal
 
 set "PROJECT_NAME=SimpleSC"
 set "PACKAGE_NAME=NSIS_Simple_Service_Plugin"
-set "REPOSITORY_URL=https://github.com/Speed7811/nsis-simple-service-plugin"
-set "SIGN_DESCRIPTION=SimpleSC - NSIS Service Control Plugin"
-set "SIGN_DLLS=1"
-set "CERTIFICATE_THUMBPRINT="
-set "TIMESTAMP_URL=http://timestamp.digicert.com"
-set "SIGNTOOL="
-set "WINDOWS_KITS_BIN=%ProgramFiles(x86)%\Windows Kits\10\bin"
 set "DIST_DIR=%~dp0dist"
 set "ANSI_OUTPUT_DIR=%~dp0output\ansi"
 set "UNICODE_OUTPUT_DIR=%~dp0output\unicode"
@@ -24,21 +17,6 @@ if "%VERSION%"=="" (
   goto failed
 )
 
-if "%SIGN_DLLS%"=="1" if "%CERTIFICATE_THUMBPRINT%"=="" (
-  echo No signing certificate configured.
-  echo Set CERTIFICATE_THUMBPRINT at the top of this script, or SIGN_DLLS=0 for an unsigned test release.
-  goto failed
-)
-
-if "%SIGN_DLLS%"=="1" if "%SIGNTOOL%"=="" (
-  for /d %%D in ("%WINDOWS_KITS_BIN%\10.*") do if exist "%%D\x64\signtool.exe" set "SIGNTOOL=%%D\x64\signtool.exe"
-)
-
-if "%SIGN_DLLS%"=="1" if not exist "%SIGNTOOL%" (
-  echo signtool.exe not found. Install the Windows SDK or set SIGNTOOL at the top of this script.
-  goto failed
-)
-
 if not "%~2"=="elevated" (
   net session >nul 2>&1
   if errorlevel 1 (
@@ -49,18 +27,6 @@ if not "%~2"=="elevated" (
   )
 )
 
-if "%SIGN_DLLS%"=="1" (
-  set "CERTIFICATE_THUMBPRINT=%CERTIFICATE_THUMBPRINT: =%"
-)
-
-if "%SIGN_DLLS%"=="1" (
-  powershell -NoProfile -Command "if ((Test-Path 'Cert:\CurrentUser\My\%CERTIFICATE_THUMBPRINT%') -or (Test-Path 'Cert:\LocalMachine\My\%CERTIFICATE_THUMBPRINT%')) { exit 0 } else { exit 1 }"
-  if errorlevel 1 (
-    echo The signing certificate %CERTIFICATE_THUMBPRINT% was not found in the certificate store.
-    echo Check that the YubiKey is passed through to this VM and that the YubiKey Smart Card Minidriver is installed.
-    goto failed
-  )
-)
 echo === Building and testing the ANSI plugin
 call "%~dp0build-delphi6.bat" nopause
 if errorlevel 1 goto failed
@@ -70,16 +36,12 @@ echo === Building and testing the Unicode plugin
 call "%~dp0build-delphi13.bat" nopause
 if errorlevel 1 goto failed
 
-if "%SIGN_DLLS%"=="1" (
-  echo.
-  echo === Signing the DLLs, enter the PIN of the YubiKey when asked
-  "%SIGNTOOL%" sign /sha1 %CERTIFICATE_THUMBPRINT% /fd SHA256 /tr "%TIMESTAMP_URL%" /td SHA256 /d "%SIGN_DESCRIPTION%" /du "%REPOSITORY_URL%" "%ANSI_OUTPUT_DIR%\%PROJECT_NAME%.dll" "%UNICODE_OUTPUT_DIR%\%PROJECT_NAME%.dll"
-  if errorlevel 1 goto failed
-  "%SIGNTOOL%" verify /pa "%ANSI_OUTPUT_DIR%\%PROJECT_NAME%.dll" "%UNICODE_OUTPUT_DIR%\%PROJECT_NAME%.dll"
-  if errorlevel 1 goto failed
-) else (
-  echo.
-  echo === SIGN_DLLS=0: the DLLs are NOT signed
+echo.
+echo === Checking the signatures of the DLLs
+powershell -NoProfile -Command "$notValid = Get-AuthenticodeSignature -LiteralPath '%ANSI_OUTPUT_DIR%\%PROJECT_NAME%.dll', '%UNICODE_OUTPUT_DIR%\%PROJECT_NAME%.dll' | Where-Object Status -ne 'Valid'; if ($notValid) { $notValid | Format-Table -AutoSize Path, Status, StatusMessage; exit 1 }"
+if errorlevel 1 (
+  echo The DLLs are not validly signed. Set CODE_SIGNING=1 in the build scripts.
+  goto failed
 )
 
 echo.

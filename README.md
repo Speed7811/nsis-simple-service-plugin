@@ -384,6 +384,19 @@ After a successful build both scripts run the tests of the built variant (see be
 at the top of a script to skip them. On a build or test error the console window stays open
 until a key is pressed.
 
+Before the tests run, both scripts sign the built DLL with the code signing certificate on a
+YubiKey. The signing uses [`tools/Sign.ps1`](tools/Sign.ps1) with [Jsign](https://ebourg.github.io/jsign/)
+(`tools/jsign-7.6.jar`, needs Java) and the public certificate `tools/Certificate.pem`; it signs with
+SHA-1 and SHA-256 and adds a timestamp. The YubiKey PIN is asked for on every run unless it was saved
+once for the current Windows user:
+
+```
+powershell -ExecutionPolicy Bypass -File tools\Sign.ps1 -SavePin
+```
+
+Set `CODE_SIGNING=0` at the top of a script to build without signing. `release.bat` only packs
+validly signed DLLs.
+
 ## Tests
 
 The folder [`tests`](tests) contains an NSIS test installer that calls every plugin function
